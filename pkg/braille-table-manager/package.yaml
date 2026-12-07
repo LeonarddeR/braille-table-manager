@@ -1,0 +1,28 @@
+# Custom Braille table manager as a package for the reader. Build the program first, from the
+# repository root: `cargo bread build -p braille-table-manager -o pkg/braille-table-manager/dist/braille-table-manager`
+# (cargo-bread is in bread-app's repository). Then run `breadpkg build` here. The menu and boot
+# steps register and start it.
+package:
+  name: braille-table-manager
+  version: "0.1.0-3"
+  arch: armv7-3.2
+  abi: firmware
+  description: Installs, lists and removes custom liblouis braille tables.
+  maintainer: LibreBraille
+  license: MIT
+  reboot-required: true
+  depends:
+    - bread-app-runtime >= 0.4-5
+    - bread-menuext >= 0.3-2
+  targets: [braille-reader-2.6.0]
+
+pipeline:
+  - uses: install
+    with: {from: dist/braille-table-manager, to: /opt/lib/braille-table-manager/braille-table-manager, mode: "0755"}
+  - uses: menu
+    with:
+      app_id: org.librebraille.braille-table-manager
+      name: custom braille table manager
+      exec: /opt/bin/bread-app-run /opt/lib/braille-table-manager/braille-table-manager
+      service: braille_table_manager
+  - uses: boot

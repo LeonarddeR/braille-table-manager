@@ -1,0 +1,12 @@
+[package]
+name = "braille-table-manager"
+version = "0.1.0"
+edition = "2024"
+description = "Custom Braille table manager: installs, lists and removes custom liblouis tables on a Braille Reader"
+license = "MIT"
+publish = false
+
+[dependencies]
+braille-table-manager-core = { path = "../core" }
+bread-app = { git = "ssh://git@github.com/LibreBraille/bread-app.git" }
+bread-ui = { git = "ssh://git@github.com/LibreBraille/bread-ui.git", rev = "b6c745812910bab2a733880b2872a3806f0aff18" }
