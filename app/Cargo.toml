@@ -8,5 +8,5 @@ publish = false
 
 [dependencies]
 braille-table-manager-core = { path = "../core" }
-bread-app = { git = "ssh://git@github.com/LibreBraille/bread-app.git" }
-bread-ui = { git = "ssh://git@github.com/LibreBraille/bread-ui.git", rev = "b6c745812910bab2a733880b2872a3806f0aff18" }
+bread-app = { git = "https://github.com/LibreBraille/bread-app.git" }
+bread-ui = { git = "https://github.com/LibreBraille/bread-ui.git", rev = "b648576764e4ba6ea3a16352b0c2f9f996270b62" }
