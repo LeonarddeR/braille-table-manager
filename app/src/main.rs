@@ -110,6 +110,17 @@ fn add(s: &mut State, ui: &mut Ctx<State>) {
             }
             Err(ResolveError::Read(name, e)) => return ui.message(format!("cannot read {name}: {e}"), None),
         };
+        let installed = Registry::load(&s.paths.registry)
+            .ok()
+            .and_then(|r| r.tables.into_iter().find(|t| t.main == plan.main));
+        if let Some(installed) = installed {
+            let name = installed.name;
+            return ui.confirm(format!("update {name}?"), move |s: &mut State, ui, yes| {
+                if yes {
+                    update(s, ui, plan, name);
+                }
+            });
+        }
         let table = fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         let found = prefill(&table);
         let codes: Vec<String> = fs::read_to_string(&s.paths.config)
@@ -188,6 +199,32 @@ fn install(s: &mut State, ui: &mut Ctx<State>, plan: Plan, choice: Choice) {
                 Err(e) => {
                     log(format!("installing {name} failed: {e:?}"));
                     ui.message(format!("installing failed: {e:?}"), None);
+                }
+            }
+        },
+    );
+}
+
+/// Replaces the files of the installed table `name` with the planned ones.
+fn update(s: &mut State, ui: &mut Ctx<State>, plan: Plan, name: String) {
+    let wait = ui.wait("updating", WaitFlags { percent: false, step: false }, None);
+    let paths = s.paths.clone();
+    ui.spawn(
+        move || manage::update(&paths, &plan, &check_table, now()),
+        move |_: &mut State, ui, result| {
+            ui.end_wait(wait);
+            match result {
+                Ok(_) => {
+                    log(format!("updated {name}"));
+                    ui.message(format!("{name} is updated. Restart the reader to use it."), None);
+                }
+                Err(InstallError::Check(output)) => {
+                    log(format!("{name} has errors: {output}"));
+                    ui.document(format!("{name} has errors and was not updated.\n\n{output}"));
+                }
+                Err(e) => {
+                    log(format!("updating {name} failed: {e:?}"));
+                    ui.message(format!("updating failed: {e:?}"), None);
                 }
             }
         },

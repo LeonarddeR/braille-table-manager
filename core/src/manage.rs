@@ -150,12 +150,82 @@ pub fn remove(paths: &Paths, name: &str) -> Result<(), RemoveError> {
     if let Ok(new_config) = config::remove(&config, name, &paths.tables_text()) {
         write_atomic(&paths.config, new_config.as_bytes()).map_err(io)?;
     }
-    match fs::remove_dir_all(paths.tables.join(&folder)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io(e)),
-        _ => {}
+    for dir in [folder.clone(), format!("{folder}.new"), format!("{folder}.old")] {
+        remove_dir(&paths.tables.join(dir)).map_err(io)?;
     }
     registry.tables.remove(index);
     registry.save(&paths.registry).map_err(io)
+}
+
+/// Replaces the files of the installed table whose main file is `plan.main`: copies them into
+/// `<folder>.new`, checks the table there and swaps the folders. The config is left as it is.
+pub fn update(
+    paths: &Paths,
+    plan: &Plan,
+    check: &dyn Fn(&Path) -> Result<(), String>,
+    now: u64,
+) -> Result<Installed, InstallError> {
+    let io = |e: io::Error| InstallError::Io(e.to_string());
+    let mut registry = Registry::load(&paths.registry).map_err(io)?;
+    let index = registry
+        .tables
+        .iter()
+        .position(|t| t.main == plan.main)
+        .ok_or_else(|| InstallError::Io(format!("no installed table uses {}", plan.main)))?;
+    let folder = registry.tables[index].folder.clone();
+    if !valid_name(&folder) {
+        return Err(InstallError::Io(format!("invalid folder name {folder:?}")));
+    }
+    let dir = paths.tables.join(&folder);
+    let staged = paths.tables.join(format!("{folder}.new"));
+    let old = paths.tables.join(format!("{folder}.old"));
+    if !dir.exists() && old.exists() {
+        fs::rename(&old, &dir).map_err(io)?;
+    }
+    remove_dir(&staged).map_err(io)?;
+    remove_dir(&old).map_err(io)?;
+    let staging = (|| {
+        fs::create_dir_all(&staged).map_err(io)?;
+        for file in std::iter::once(&plan.main).chain(&plan.copies) {
+            fs::copy(plan.folder.join(file), staged.join(file)).map_err(io)?;
+        }
+        check(&staged.join(&plan.main)).map_err(InstallError::Check)
+    })();
+    if let Err(e) = staging {
+        let _ = fs::remove_dir_all(&staged);
+        return Err(e);
+    }
+    let had_folder = dir.exists();
+    if had_folder {
+        fs::rename(&dir, &old).map_err(io)?;
+    }
+    if let Err(e) = fs::rename(&staged, &dir) {
+        if had_folder {
+            let _ = fs::rename(&old, &dir);
+        }
+        return Err(io(e));
+    }
+    let record = &mut registry.tables[index];
+    record.includes = plan.copies.clone();
+    record.installed_at = now;
+    let record = record.clone();
+    if let Err(e) = registry.save(&paths.registry) {
+        if had_folder && fs::rename(&dir, &staged).is_ok() {
+            let _ = fs::rename(&old, &dir);
+            let _ = fs::remove_dir_all(&staged);
+        }
+        return Err(io(e));
+    }
+    let _ = fs::remove_dir_all(&old);
+    Ok(record)
+}
+
+/// Deletes a folder and its contents. A missing folder is not an error.
+fn remove_dir(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -268,5 +338,137 @@ mod tests {
             remove(&s.paths, "Alpha Liblouis computer"),
             Err(RemoveError::NotInstalled("Alpha Liblouis computer".to_string()))
         );
+    }
+
+    /// Rewrites the table on storage to include other.uti instead of local.uti.
+    fn new_version(s: &Setup) -> Plan {
+        fs::write(s.storage.join("main.utb"), "include other.uti\ninclude fw.utb\n").unwrap();
+        fs::write(s.storage.join("other.uti"), "sign c 3\n").unwrap();
+        resolve(&s.storage.join("main.utb"), &s.paths.firmware_tables).unwrap()
+    }
+
+    #[test]
+    fn update_replaces_the_files_and_keeps_the_config() {
+        let s = setup();
+        let old = install_gamma(&s, &|_: &Path| Ok(())).unwrap();
+        let config = fs::read(&s.paths.config).unwrap();
+        let plan = new_version(&s);
+        let checked = RefCell::new(None);
+        let record = update(
+            &s.paths,
+            &plan,
+            &|p: &Path| {
+                *checked.borrow_mut() = Some(p.to_path_buf());
+                Ok(())
+            },
+            1_700_000_100,
+        )
+        .unwrap();
+        assert_eq!(checked.into_inner(), Some(s.paths.tables.join("1.new").join("main.utb")));
+        let folder = s.paths.tables.join("1");
+        assert!(folder.join("other.uti").is_file());
+        assert!(!folder.join("local.uti").exists());
+        assert_eq!(fs::read_to_string(folder.join("main.utb")).unwrap(), "include other.uti\ninclude fw.utb\n");
+        assert_eq!(fs::read(&s.paths.config).unwrap(), config);
+        assert_eq!(record, Installed { includes: vec!["other.uti".to_string()], installed_at: 1_700_000_100, ..old });
+        assert_eq!(Registry::load(&s.paths.registry).unwrap().tables, vec![record]);
+        assert!(!s.paths.tables.join("1.new").exists());
+        assert!(!s.paths.tables.join("1.old").exists());
+    }
+
+    #[test]
+    fn a_failing_update_check_changes_nothing() {
+        let s = setup();
+        install_gamma(&s, &|_: &Path| Ok(())).unwrap();
+        let config = fs::read(&s.paths.config).unwrap();
+        let registry = Registry::load(&s.paths.registry).unwrap();
+        let plan = new_version(&s);
+        let result = update(&s.paths, &plan, &|_: &Path| Err("main.utb:1: error".to_string()), 1_700_000_100);
+        assert_eq!(result, Err(InstallError::Check("main.utb:1: error".to_string())));
+        let folder = s.paths.tables.join("1");
+        assert_eq!(fs::read_to_string(folder.join("local.uti")).unwrap(), "sign a 1\n");
+        assert_eq!(fs::read_to_string(folder.join("main.utb")).unwrap(), "include local.uti\ninclude fw.utb\n");
+        assert_eq!(Registry::load(&s.paths.registry).unwrap(), registry);
+        assert_eq!(fs::read(&s.paths.config).unwrap(), config);
+        assert!(!s.paths.tables.join("1.new").exists());
+    }
+
+    #[test]
+    fn a_leftover_staging_folder_does_not_block_the_update() {
+        let s = setup();
+        install_gamma(&s, &|_: &Path| Ok(())).unwrap();
+        fs::create_dir_all(s.paths.tables.join("1.new")).unwrap();
+        fs::write(s.paths.tables.join("1.new").join("stale.uti"), "sign d 4\n").unwrap();
+        fs::create_dir_all(s.paths.tables.join("1.old")).unwrap();
+        let plan = new_version(&s);
+        assert!(update(&s.paths, &plan, &|_: &Path| Ok(()), 1_700_000_100).is_ok());
+        assert!(!s.paths.tables.join("1").join("stale.uti").exists());
+        assert!(!s.paths.tables.join("1.new").exists());
+        assert!(!s.paths.tables.join("1.old").exists());
+    }
+
+    #[test]
+    fn update_restores_a_folder_left_in_old() {
+        let s = setup();
+        install_gamma(&s, &|_: &Path| Ok(())).unwrap();
+        fs::rename(s.paths.tables.join("1"), s.paths.tables.join("1.old")).unwrap();
+        let plan = new_version(&s);
+        let result = update(&s.paths, &plan, &|_: &Path| Err("main.utb:1: error".to_string()), 1_700_000_100);
+        assert_eq!(result, Err(InstallError::Check("main.utb:1: error".to_string())));
+        let folder = s.paths.tables.join("1");
+        assert_eq!(fs::read_to_string(folder.join("main.utb")).unwrap(), "include local.uti\ninclude fw.utb\n");
+        assert_eq!(fs::read_to_string(folder.join("local.uti")).unwrap(), "sign a 1\n");
+        assert!(!s.paths.tables.join("1.old").exists());
+    }
+
+    #[test]
+    fn update_rebuilds_a_missing_folder() {
+        let s = setup();
+        install_gamma(&s, &|_: &Path| Ok(())).unwrap();
+        fs::remove_dir_all(s.paths.tables.join("1")).unwrap();
+        let plan = new_version(&s);
+        assert!(update(&s.paths, &plan, &|_: &Path| Ok(()), 1_700_000_100).is_ok());
+        let folder = s.paths.tables.join("1");
+        assert_eq!(fs::read_to_string(folder.join("main.utb")).unwrap(), "include other.uti\ninclude fw.utb\n");
+        assert!(!s.paths.tables.join("1.new").exists());
+        assert!(!s.paths.tables.join("1.old").exists());
+    }
+
+    #[test]
+    fn a_failing_registry_save_keeps_the_old_files() {
+        let s = setup();
+        install_gamma(&s, &|_: &Path| Ok(())).unwrap();
+        let registry = Registry::load(&s.paths.registry).unwrap();
+        let mut temp = s.paths.registry.as_os_str().to_owned();
+        temp.push(".tmp");
+        fs::create_dir(&temp).unwrap();
+        let plan = new_version(&s);
+        let result = update(&s.paths, &plan, &|_: &Path| Ok(()), 1_700_000_100);
+        assert!(matches!(result, Err(InstallError::Io(_))));
+        let folder = s.paths.tables.join("1");
+        assert_eq!(fs::read_to_string(folder.join("main.utb")).unwrap(), "include local.uti\ninclude fw.utb\n");
+        assert_eq!(fs::read_to_string(folder.join("local.uti")).unwrap(), "sign a 1\n");
+        assert_eq!(Registry::load(&s.paths.registry).unwrap(), registry);
+        assert!(!s.paths.tables.join("1.new").exists());
+        assert!(!s.paths.tables.join("1.old").exists());
+    }
+
+    #[test]
+    fn remove_deletes_leftover_staging_folders() {
+        let s = setup();
+        install_gamma(&s, &|_: &Path| Ok(())).unwrap();
+        fs::create_dir_all(s.paths.tables.join("1.new")).unwrap();
+        fs::create_dir_all(s.paths.tables.join("1.old")).unwrap();
+        remove(&s.paths, "Gamma Liblouis").unwrap();
+        assert!(!s.paths.tables.join("1.new").exists());
+        assert!(!s.paths.tables.join("1.old").exists());
+    }
+
+    #[test]
+    fn update_refuses_a_table_it_did_not_install() {
+        let s = setup();
+        let plan = new_version(&s);
+        assert!(matches!(update(&s.paths, &plan, &|_: &Path| Ok(()), 1_700_000_100), Err(InstallError::Io(_))));
+        assert!(!s.paths.tables.exists());
     }
 }

@@ -4,7 +4,7 @@
 # steps register and start it.
 package:
   name: braille-table-manager
-  version: "0.1.0-3"
+  version: "0.1.0-4"
   arch: armv7-3.2
   abi: firmware
   description: Installs, lists and removes custom liblouis braille tables.
