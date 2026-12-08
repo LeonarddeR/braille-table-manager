@@ -8,7 +8,7 @@ package:
   arch: armv7-3.2
   abi: firmware
   description: Installs, lists and removes custom liblouis braille tables.
-  maintainer: LibreBraille
+  maintainer: Leonard de Ruijter <3049216+LeonarddeR@users.noreply.github.com>
   license: MIT
   reboot-required: true
   depends:
